@@ -149,9 +149,44 @@ function createFileRow(file) {
     inspect.textContent = 'فك الضغط وفحص المشروع';
     inspect.addEventListener('click', () => inspectFile(file, row, inspect));
     row.append(inspect);
+    if (conversionEnabled) {
+      const convert = document.createElement('button');
+      convert.className = 'inspect-button';
+      convert.type = 'button';
+      convert.textContent = 'تحويل إلى IPA';
+      convert.addEventListener('click', () => convertFile(file, convert));
+      row.append(convert);
+    }
   }
 
   return row;
+}
+
+let conversionEnabled = false;
+
+async function convertFile(file, button) {
+  button.disabled = true;
+  showStatus(`جارٍ تحويل ${file.name}…`, 0);
+  try {
+    const start = await fetch(`/api/files/${encodeURIComponent(file.id)}/convert`, { method: 'POST' });
+    const started = await start.json();
+    if (!start.ok) throw new Error(started.error || 'تعذر بدء التحويل.');
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      const poll = await fetch(`/api/conversions/${started.conversion.id}`);
+      const { conversion, error } = await poll.json();
+      if (!poll.ok) throw new Error(error || 'تعذر قراءة حالة التحويل.');
+      if (conversion.status === 'failed') throw new Error(conversion.message);
+      if (conversion.status === 'done') break;
+      showStatus(conversion.message, 50);
+    }
+    showStatus('اكتمل التحويل إلى IPA.', 100);
+    loadFiles();
+  } catch (error) {
+    showStatus(error.message || 'فشل التحويل.', 0, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function inspectFile(file, row, button) {
@@ -191,7 +226,11 @@ async function inspectFile(file, row, button) {
 
 fetch('/api/config')
   .then((response) => response.json())
-  .then((data) => { document.querySelector('#size-limit').textContent = formatSize(data.maxFileSize); })
+  .then((data) => {
+    document.querySelector('#size-limit').textContent = formatSize(data.maxFileSize);
+    conversionEnabled = Boolean(data.conversionEnabled);
+    loadFiles();
+  })
   .catch(() => { document.querySelector('#size-limit').textContent = 'حسب إعدادات الخادم'; });
 
 loadFiles();
