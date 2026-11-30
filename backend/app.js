@@ -8,6 +8,7 @@ const express = require('express');
 const multer = require('multer');
 const { rateLimit } = require('express-rate-limit');
 const yauzl = require('yauzl');
+const { createConverter } = require('./converter');
 
 const DEFAULT_MAX_FILE_SIZE = 5 * 1024 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 100000;
@@ -161,6 +162,19 @@ function createApp(options = {}) {
     )
   `);
 
+  const converter = createConverter({
+    db,
+    uploadsDir,
+    fetchImpl: options.fetchImpl,
+    pollIntervalMs: options.pollIntervalMs,
+    config: {
+      token: options.githubToken ?? process.env.GITHUB_TOKEN,
+      repo: options.builderRepo || process.env.BUILDER_REPO || 'deaf6065/ipa-builder',
+      ref: options.builderRef || process.env.BUILDER_REF || 'main',
+      publicUrl: (options.publicUrl ?? process.env.PUBLIC_URL ?? '').replace(/\/+$/, ''),
+    },
+  });
+
   const app = express();
   app.disable('x-powered-by');
   app.use((req, res, next) => {
@@ -198,7 +212,7 @@ function createApp(options = {}) {
   });
 
   app.get('/api/config', (_req, res) => {
-    res.json({ maxFileSize });
+    res.json({ maxFileSize, conversionEnabled: converter.enabled });
   });
 
   for (const kind of ['ipa', 'zip']) {
@@ -287,6 +301,31 @@ function createApp(options = {}) {
       }
       return res.status(400).json({ error: 'تعذر فك الضغط؛ قد يكون الأرشيف تالفاً أو غير صالح.' });
     }
+  });
+
+  app.post('/api/files/:id/convert', inspectLimiter, (req, res) => {
+    if (!converter.enabled) {
+      return res.status(503).json({ error: 'التحويل غير مفعّل: اضبط GITHUB_TOKEN وPUBLIC_URL على الخادم.' });
+    }
+    const file = UUID_PATTERN.test(req.params.id)
+      ? db.prepare('SELECT id, kind, original_name FROM files WHERE id = ?').get(req.params.id)
+      : null;
+    if (!file) return res.status(404).json({ error: 'الملف غير موجود.' });
+    if (file.kind !== 'zip') return res.status(400).json({ error: 'التحويل متاح لملفات ZIP فقط.' });
+    return res.status(202).json({ conversion: converter.get(converter.start(file)) });
+  });
+
+  app.get('/api/conversions/:id', (req, res) => {
+    const conversion = UUID_PATTERN.test(req.params.id) ? converter.get(req.params.id) : null;
+    if (!conversion) return res.status(404).json({ error: 'عملية التحويل غير موجودة.' });
+    return res.json({ conversion });
+  });
+
+  // يستخدمه منفّذ البناء على GitHub لتنزيل المشروع برمز مؤقت
+  app.get('/api/conversions/:id/source', (req, res) => {
+    const fileId = UUID_PATTERN.test(req.params.id) ? converter.sourceFor(req.params.id, req.query.token) : null;
+    if (!fileId) return res.status(404).json({ error: 'غير موجود.' });
+    return res.sendFile(path.join(uploadsDir, `${fileId}.zip`));
   });
 
   app.use((error, _req, res, _next) => {

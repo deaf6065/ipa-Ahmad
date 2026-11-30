@@ -91,7 +91,7 @@ test('defaults to a 5 GiB upload limit', async () => {
   try {
     await new Promise((resolve) => defaultServer.once('listening', resolve));
     const response = await fetch(`http://127.0.0.1:${defaultServer.address().port}/api/config`);
-    assert.deepEqual(await response.json(), { maxFileSize: 5 * 1024 * 1024 * 1024 });
+    assert.deepEqual(await response.json(), { maxFileSize: 5 * 1024 * 1024 * 1024, conversionEnabled: false });
   } finally {
     await new Promise((resolve) => defaultServer.close(resolve));
     defaultApp.locals.closeDatabase();
@@ -173,4 +173,74 @@ test('refuses to inspect a non-ZIP item', async () => {
 test('rejects non-UUID inspection identifiers', async () => {
   const inspected = await fetch(`${baseUrl}/api/files/../../etc/passwd/inspect`, { method: 'POST' });
   assert.notEqual(inspected.status, 200);
+});
+
+test('converts a ZIP to a real IPA through the GitHub builder', async () => {
+  const convDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ipa-ahmad-conv-test-'));
+  const artifact = makeZip('app.ipa', 'IPA-BYTES');
+  const calls = [];
+  let polls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    calls.push(url);
+    const json = (body) => new Response(JSON.stringify(body), { status: 200 });
+    if (url.endsWith('/dispatches')) {
+      const { inputs } = JSON.parse(init.body);
+      fetchImpl.inputs = inputs;
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes('/workflows/xbuild.yml/runs')) {
+      polls += 1;
+      return json({ workflow_runs: [{
+        id: 7, display_title: `xbuild ${fetchImpl.inputs.job}`, created_at: new Date().toISOString(),
+        status: polls < 2 ? 'in_progress' : 'completed', conclusion: 'success', html_url: 'https://github.com/run/7',
+      }] });
+    }
+    if (url.endsWith('/runs/7/artifacts')) return json({ artifacts: [{ name: 'app', archive_download_url: 'https://api.github.com/artifact.zip' }] });
+    if (url.endsWith('/artifact.zip')) return new Response(artifact, { status: 200 });
+    throw new Error(`unexpected ${url}`);
+  };
+  const convApp = createApp({
+    dataDir: convDir, fetchImpl, pollIntervalMs: 5, githubToken: 't', publicUrl: 'https://example.test/',
+  });
+  const convServer = convApp.listen(0);
+  await new Promise((resolve) => convServer.once('listening', resolve));
+  const base = `http://127.0.0.1:${convServer.address().port}`;
+  try {
+    const form = new FormData();
+    form.append('file', new Blob([makeZip('App.swift', '@main')]), 'MyApp.zip');
+    const { file } = await fetch(`${base}/api/uploads/zip`, { method: 'POST', body: form }).then((r) => r.json());
+
+    const started = await fetch(`${base}/api/files/${file.id}/convert`, { method: 'POST' });
+    assert.equal(started.status, 202);
+    const { conversion } = await started.json();
+
+    const src = new URL(fetchImpl.inputs.src);
+    assert.equal(src.origin, 'https://example.test');
+    assert.equal((await fetch(`${base}${src.pathname}?token=wrong`)).status, 404);
+    assert.equal((await fetch(`${base}${src.pathname}${src.search}`)).status, 200);
+
+    let state;
+    for (let i = 0; i < 200 && state?.status !== 'done'; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      ({ conversion: state } = await fetch(`${base}/api/conversions/${conversion.id}`).then((r) => r.json()));
+      assert.notEqual(state.status, 'failed', state.message);
+    }
+    assert.equal(state.status, 'done');
+    const { files } = await fetch(`${base}/api/files`).then((r) => r.json());
+    const ipa = files.find((f) => f.id === state.resultFileId);
+    assert.equal(ipa.kind, 'ipa');
+    assert.equal(ipa.name, 'MyApp.ipa');
+    assert.equal(await fs.readFile(path.join(convDir, 'uploads', `${ipa.id}.ipa`), 'utf8'), 'IPA-BYTES');
+    assert.equal((await fetch(`${base}${src.pathname}${src.search}`)).status, 404);
+  } finally {
+    await new Promise((resolve) => convServer.close(resolve));
+    convApp.locals.closeDatabase();
+    await fs.rm(convDir, { recursive: true, force: true });
+  }
+});
+
+test('refuses to convert when the builder is not configured', async () => {
+  const { file } = await upload('zip', 'x.zip', makeZip('a', 'b')).then((r) => r.json());
+  const response = await fetch(`${baseUrl}/api/files/${file.id}/convert`, { method: 'POST' });
+  assert.equal(response.status, 503);
 });
